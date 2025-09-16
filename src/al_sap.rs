@@ -234,6 +234,9 @@ impl AlServiceAccessPoint {
                             self.enabled = false;
                         }
                     };
+ 		    // Set local role based on service type upon registration
+                    // disallow for multiple controllers
+                    let mut registration_error = false;
                     self.service_type = Some(request.service_type);
                     match request.service_type {
                         ServiceType::EasyMeshAgent => {
@@ -252,7 +255,18 @@ impl AlServiceAccessPoint {
                                 self.interface_name.clone(),
                             )
                             .await;
-                            db.set_local_role(Some(Role::Registrar)).await;
+                            // Check if there is another registrar
+                            db.set_local_role(if db.is_there_registrar_already().await {
+                                tracing::info!(
+                                    "There is alread another Registrar. Setting up NONE"
+                                );
+                                registration_error = true;
+                                None
+                            } else {
+                                tracing::info!("Registering as Registrar");
+                                Some(Role::Registrar)
+                            })
+                            .await;
                         }
                     };
 
@@ -267,7 +281,11 @@ impl AlServiceAccessPoint {
                     let response = AlServiceRegistrationResponse {
                         al_mac_address_local: al_mac,
                         message_id_range: (0, 65535),
-                        result: RegistrationResult::Success,
+                        result: if registration_error {
+                            RegistrationResult::ControlerAlreadyInNetwork
+                        } else {
+                            RegistrationResult::Success
+                        },
                     };
 
                     let _ = self
@@ -295,23 +313,6 @@ impl AlServiceAccessPoint {
             .send(Bytes::from(serialized.clone()))
             .await?;
         Ok(())
-    }
-
-    pub async fn check_if_role_match(&self, role: Role) -> bool {
-        let db = TopologyDatabase::get_instance(
-            get_local_al_mac(self.interface_name.clone()).unwrap(),
-            self.interface_name.clone(),
-        )
-        .await;
-        if let Some(local_role) = db.get_local_role().await {
-            tracing::trace!("Compare local_role {local_role:?} with {role:?}");
-            role == local_role
-        } else {
-            tracing::error!(
-                "Local role not set in TopologyDB, should be alread set at this moment!"
-            );
-            false
-        }
     }
 }
 
@@ -391,52 +392,6 @@ pub async fn service_access_point_data_indication(sdu: &SDU) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub async fn intercept_roles_and_compare_with_local(sdu_payload: Vec<u8>) {
-    tracing::trace!("Intercepting role to check against topology database local role");
-    let mut expected_role: Option<Role> = None;
-    match CMDU::parse(&sdu_payload) {
-        Ok((_, parsed_cmd)) => {
-            for tlv in parsed_cmd.get_tlvs() {
-                if tlv.tlv_type == IEEE1905TLVType::SearchedRole.to_u8() {
-                    //Registrar -- controller
-                    expected_role = Some(Role::Registrar);
-                    break;
-                } else if tlv.tlv_type == IEEE1905TLVType::SupportedRole.to_u8() {
-                    //registry -- agent
-                    expected_role = Some(Role::Enrollee);
-                    break;
-                }
-            }
-        }
-        Err(_) => {
-            tracing::error!("SDU payload parse ERROR. We expect valid SDU/CMDU here!");
-        }
-    }
-    if let Some(role) = expected_role {
-        tracing::trace!("Comparing with role stored in topology database");
-        if let Some(sap_instance_arc) = get_instance_mut().await {
-            let sap_instance = sap_instance_arc.lock().await;
-            //tracing::debug!("Got SAP_INSTANCE");
-            let res = sap_instance.check_if_role_match(role).await;
-            if res {
-                tracing::trace!(
-                    "Role match. SAP registered as {:?} wich match intercepted role: {:?}",
-                    sap_instance.service_type,
-                    role
-                );
-            } else {
-                tracing::error!(
-                    "Role mismatch! SAP registered as {:?} does not match intercepted role: {:?}",
-                    sap_instance.service_type,
-                    role
-                );
-            }
-        }
-    } else {
-        tracing::warn!("No role to intercept!");
-    }
 }
 
 pub async fn service_access_point_data_request() -> Result<SDU, AlSapError> {
@@ -572,8 +527,7 @@ pub async fn service_access_point_data_request() -> Result<SDU, AlSapError> {
         message.ok_or_else(|| AlSapError::Other("No fragments received".to_string()))?;
     final_message.payload = assembled_payload;
 
-    intercept_roles_and_compare_with_local(final_message.payload.clone()).await;
-
+    tracing::trace!(target:"PP_DEBUG ","TRY_SEND_CMDU_FROM_SDU");
     let _result = send_cmdu_from_sdu(final_message.clone()).await;
 
     Ok(final_message)

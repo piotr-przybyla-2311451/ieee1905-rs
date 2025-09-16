@@ -32,10 +32,10 @@ use crate::cmdu::TLV;
 use crate::cmdu_codec::*;
 use crate::ethernet_subject_transmission::EthernetSender;
 use crate::interface_manager::get_mac_address_by_interface;
-use crate::topology_manager::{TopologyDatabase, UpdateType};
+use crate::task_registry::TASK_REGISTRY;
+use crate::topology_manager::{Role, TopologyDatabase, UpdateType};
 use crate::MessageIdGenerator;
 use crate::SDU;
-use crate::task_registry::TASK_REGISTRY;
 
 pub async fn cmdu_topology_discovery_transmission(
     interface: String,
@@ -45,7 +45,6 @@ pub async fn cmdu_topology_discovery_transmission(
     interface_mac_address: MacAddr,
 ) {
     let task_handle = task::spawn(async move {
-
         let mut ticker = interval(Duration::from_secs(30)); // Creates a ticker that ticks every 5 seconds
 
         loop {
@@ -76,9 +75,9 @@ pub async fn cmdu_topology_discovery_transmission(
             };
 
             let mut serialized_payload: Vec<u8> = vec![];
-                serialized_payload.extend(al_mac_tlv.serialize() );
-                serialized_payload.extend( mac_address_tlv.serialize() );
-                serialized_payload.extend( end_of_message_tlv.serialize() );
+            serialized_payload.extend(al_mac_tlv.serialize());
+            serialized_payload.extend(mac_address_tlv.serialize());
+            serialized_payload.extend(end_of_message_tlv.serialize());
 
             // Construct CMDU
             let cmdu_topology_discovery = CMDU {
@@ -130,7 +129,7 @@ pub async fn cmdu_topology_query_transmission(
     local_al_mac_address: MacAddr,
     remote_al_mac_address: MacAddr,
     interface_mac_address: MacAddr,
-    ) {
+) {
     let task_handle = task::spawn(async move {
         let message_id = message_id_generator.next_id();
         debug!(
@@ -177,8 +176,8 @@ pub async fn cmdu_topology_query_transmission(
             tlv_value: None,
         };
         let mut serialized_payload: Vec<u8> = vec![];
-            serialized_payload.extend(al_mac_tlv.serialize() );
-            serialized_payload.extend( end_of_message_tlv.serialize() );
+        serialized_payload.extend(al_mac_tlv.serialize());
+        serialized_payload.extend(end_of_message_tlv.serialize());
         // Construct CMDU
         let cmdu_topology_query = CMDU {
             message_version: 1,
@@ -338,7 +337,7 @@ pub async fn cmdu_topology_response_transmission(
                 if *neighbor_mac == local_al_mac_address {
                     continue; // Dont include your self as a neighbor
 
-                // set neighbor_flags based on metadata
+                    // set neighbor_flags based on metadata
                 }
                 let neighbor_flags = match neighbor_node.metadata.lldp_neighbor {
                     Some(true) => 0b1000_0000,
@@ -381,10 +380,10 @@ pub async fn cmdu_topology_response_transmission(
         };
 
         let mut serialized_payload: Vec<u8> = vec![];
-            serialized_payload.extend(al_mac_tlv.serialize() );
-            serialized_payload.extend( device_information_tlv.serialize() );
-            serialized_payload.extend( ieee_neighbors_tlv.serialize() );
-            serialized_payload.extend( end_of_message_tlv.serialize() );
+        serialized_payload.extend(al_mac_tlv.serialize());
+        serialized_payload.extend(device_information_tlv.serialize());
+        serialized_payload.extend(ieee_neighbors_tlv.serialize());
+        serialized_payload.extend(end_of_message_tlv.serialize());
 
         // Construct the CMDU
         let cmdu_topology_response = CMDU {
@@ -454,9 +453,8 @@ pub async fn cmdu_topology_notification_transmission(
     sender: Arc<EthernetSender>,
     message_id_generator: Arc<MessageIdGenerator>,
     local_al_mac_address: MacAddr,
-    forwarding_interface_mac: MacAddr
-)
-     {
+    forwarding_interface_mac: MacAddr,
+) {
     let task_handle = task::spawn(async move {
         let message_id = message_id_generator.next_id();
         trace!(
@@ -486,10 +484,9 @@ pub async fn cmdu_topology_notification_transmission(
             tlv_value: None,
         };
 
-
         let mut serialized_payload: Vec<u8> = vec![];
-            serialized_payload.extend(al_mac_tlv.serialize() );
-            serialized_payload.extend( end_of_message_tlv.serialize() );
+        serialized_payload.extend(al_mac_tlv.serialize());
+        serialized_payload.extend(end_of_message_tlv.serialize());
 
         // Construct the Topology Notification CMDU
         let cmdu_topology_notification = CMDU {
@@ -534,18 +531,135 @@ pub async fn cmdu_topology_notification_transmission(
     TASK_REGISTRY.lock().await.push(task_handle);
 }
 
+pub async fn check_if_role_match(
+    local_al_mac: Option<MacAddr>,
+    interface_name: String,
+    role: Role,
+) -> bool {
+    let db = TopologyDatabase::get_instance(local_al_mac.unwrap(), interface_name).await;
+    if let Some(local_role) = db.get_local_role().await {
+        tracing::trace!("Compare local_role {local_role:?} with {role:?}");
+        let res = role == local_role;
+        if res {
+            tracing::trace!(
+                "Role match. SAP registered as {:?} wich match intercepted role: {:?}",
+                local_role,
+                role
+            );
+        } else {
+            tracing::error!(
+                "Role mismatch! SAP registered as {:?} does not match intercepted role: {:?}",
+                local_role,
+                role
+            );
+        }
+        res
+    } else {
+        tracing::error!("Local role not set in TopologyDB, should be alread set at this moment!");
+        false
+    }
+}
 
+pub async fn block_cmdu_for_certain_role(
+    local_al_mac: Option<MacAddr>,
+    interface_name: String,
+    cmdu: CMDU,
+) -> Option<CMDU> {
+    tracing::trace!("Processing CMDU {:?}", cmdu);
+    let db = TopologyDatabase::get_instance(local_al_mac.unwrap(), interface_name).await;
+    let any_controller_in_topology = db.is_there_registrar_already().await;
 
+    if !any_controller_in_topology {
+        // if controller is not present in topology - do nothing
+        tracing::trace!("Returning CMDU as there is no controller in topology");
+        return Some(cmdu);
+    }
 
-pub async fn cmdu_from_sdu_transmission(
-    interface: String,
-    sender: Arc<EthernetSender>,
-    sdu: SDU,
-) {
+    let local_role_controller = match db.get_local_role().await.unwrap() {
+        Role::Registrar => true,
+        _ => false,
+    };
+
+    // if local_role is registrar/controller block autoconfig search
+    if cmdu.message_type == CMDUType::ApAutoConfigSearch.to_u16() && local_role_controller {
+        tracing::warn!(
+            "Becasue local role is Registrar/Controller ApAutoConfigSerch CMDU will be blocked!"
+        );
+        return None;
+    }
+    // if local_role is enrolle/agent block autconfig response
+    if cmdu.message_type == CMDUType::ApAutoConfigSearch.to_u16() && !local_role_controller {
+        tracing::warn!(
+            "Becasue local role is Enrollee/Agent ApAutoConfigResponse CMDU will be blocked!"
+        );
+        return None;
+    }
+    None
+}
+
+pub async fn intercept_compare_and_filter_based_on_role(
+    local_al_mac: Option<MacAddr>,
+    interface_name: String,
+    cmdu: CMDU,
+) -> CMDU {
+    tracing::trace!("Intercepting role to check against topology database local role");
+    let mut expected_role: Option<Role> = None;
+
+    for tlv in cmdu.clone().get_tlvs() {
+        if tlv.tlv_type == IEEE1905TLVType::SearchedRole.to_u8() {
+            //Registrar -- controller
+            if Option::is_some(&expected_role) {
+                tracing::warn!(
+                    "Expected role already set to {:?} will be overwritten with Role::Registrar",
+                    expected_role
+                )
+            }
+            expected_role = Some(Role::Registrar);
+            break;
+        } else if tlv.tlv_type == IEEE1905TLVType::SupportedRole.to_u8() {
+            //registry -- agent
+            if Option::is_some(&expected_role) {
+                tracing::warn!(
+                    "Expected role already set to {:?} will be overwritten with Role::Enrollee",
+                    expected_role
+                )
+            }
+            expected_role = Some(Role::Enrollee);
+            break;
+        }
+    }
+    if let Some(role) = expected_role {
+        let _res = check_if_role_match(local_al_mac, interface_name, role);
+    }
+
+    cmdu
+}
+
+pub async fn cmdu_from_sdu_transmission(interface: String, sender: Arc<EthernetSender>, sdu: SDU) {
     let task_handle = task::spawn(async move {
         trace!(?sdu, "Parsing CMDU from SDU payload");
         match CMDU::parse(&sdu.payload) {
-            Ok((_, cmdu)) => {
+            Ok((_, mut cmdu)) => {
+                tracing::trace!(
+                    target = "PP_DEBUG",
+                    "GOT_CMDU_FROM_SDU_TRYING_TO_INTERCEPT_FILTER_BASED_ON_ROLES"
+                );
+
+                let local_al_mac = sdu.source_al_mac_address;
+                cmdu = intercept_compare_and_filter_based_on_role(
+                    Some(local_al_mac),
+                    interface.clone(),
+                    cmdu,
+                )
+                .await;
+
+                let processed_cmdu =
+                    block_cmdu_for_certain_role(Some(local_al_mac), interface.clone(), cmdu).await;
+                if Option::is_none(&processed_cmdu) {
+                    tracing::error!("CMDU blocked due to mismatch between role and message type");
+                    return;
+                }
+
                 let destination_mac = if sdu.destination_al_mac_address == IEEE1905_CONTROL_ADDRESS
                 {
                     trace!("Parsing CMDU from SDU payload destination mac address is IEEE1905_CONTROL_ADDRESS");
@@ -584,21 +698,22 @@ pub async fn cmdu_from_sdu_transmission(
                     }
                 };
                 let source_mac = match get_mac_address_by_interface(&interface) {
-                    Some(mac) => {
-                        mac
-                    }
+                    Some(mac) => mac,
                     None => {
                         tracing::warn!("Interface {} not found or has no MAC address", interface);
                         return;
                     }
                 };
                 let ethertype = 0x893A;
-
-                let fragments = if cmdu.total_size() > 1500 {
-                    tracing::trace!("CMDU will be fragmented. CMDU total size {} max size 1500",cmdu.total_size());
-                    cmdu.fragment(1500)
+                let cmdu_to_send = processed_cmdu.unwrap();
+                let fragments = if cmdu_to_send.total_size() > 1500 {
+                    tracing::trace!(
+                        "CMDU will be fragmented. CMDU total size {} max size 1500",
+                        cmdu_to_send.total_size()
+                    );
+                    cmdu_to_send.fragment(1500)
                 } else {
-                    vec![cmdu]
+                    vec![cmdu_to_send]
                 };
                 for fragment in fragments {
                     let serialized = fragment.serialize();
@@ -619,11 +734,113 @@ pub async fn cmdu_from_sdu_transmission(
                         }
                     }
                 }
-            },
+            }
             Err(_) => {
                 error!("Failed to parse CMDU from SDU payload!");
             }
         }
     });
     TASK_REGISTRY.lock().await.push(task_handle);
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::cmdu_codec::{CMDUType, IEEE1905TLVType, CMDU};
+    use crate::tlv_cmdu_codec::TLV;
+    use crate::topology_manager::{Ieee1905DeviceData, Role, TopologyDatabase};
+    use pnet::datalink::MacAddr;
+
+    fn create_dummy_cmdu_with_tlv(tlv_type: IEEE1905TLVType) -> CMDU {
+        let tlv = TLV {
+            tlv_type: tlv_type.to_u8(),
+            tlv_length: 0,
+            tlv_value: None,
+        };
+
+        let mut payload = Vec::new();
+        payload.extend(tlv.serialize());
+
+        CMDU {
+            message_version: 1,
+            reserved: 0,
+            message_type: CMDUType::ApAutoConfigSearch.to_u16(),
+            message_id: 1,
+            fragment: 0,
+            flags: 0x80,
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_check_if_role_match_true() {
+        let mac = MacAddr::new(0, 0, 0, 0, 0, 1);
+        let db = TopologyDatabase::get_instance(mac, "eth0".to_string()).await;
+        db.set_local_role(Some(Role::Registrar)).await;
+
+        let result = check_if_role_match(Some(mac), "eth0".to_string(), Role::Registrar).await;
+        assert!(result);
+    }
+
+    #[tokio::test]
+    async fn test_check_if_role_match_false() {
+        let mac = MacAddr::new(0, 0, 0, 0, 0, 2);
+        let db = TopologyDatabase::get_instance(mac, "eth0".to_string()).await;
+        db.set_local_role(Some(Role::Enrollee)).await;
+
+        let result = check_if_role_match(Some(mac), "eth0".to_string(), Role::Registrar).await;
+        assert!(!result);
+    }
+
+    #[tokio::test]
+    async fn test_block_cmdu_for_certain_role_none_blocked() {
+        let mac = MacAddr::new(0, 0, 0, 0, 0, 3);
+        let db = TopologyDatabase::get_instance(mac, "eth0".to_string()).await;
+        db.set_local_role(Some(Role::Registrar)).await;
+
+        // Insert a Registrar device into the topology
+        let registrar_mac = MacAddr::new(0, 1, 2, 3, 4, 5);
+        let device = Ieee1905DeviceData::new(registrar_mac, None, None, Some(Role::Registrar));
+        db.update_ieee1905_topology(device, UpdateType::DiscoveryReceived, None, None)
+            .await;
+
+        let cmdu = CMDU {
+            message_version: 1,
+            reserved: 0,
+            message_type: CMDUType::ApAutoConfigSearch.to_u16(),
+            message_id: 1,
+            fragment: 0,
+            flags: 0x80,
+            payload: vec![],
+        };
+
+        let result = block_cmdu_for_certain_role(Some(mac), "eth0".to_string(), cmdu.clone()).await;
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_intercept_compare_and_filter_based_on_role_supported_role() {
+        let mac = MacAddr::new(0, 0, 0, 0, 0, 4);
+        let db = TopologyDatabase::new(mac, "eth0".to_string()).await;
+        db.set_local_role(Some(Role::Enrollee)).await;
+
+        let cmdu = create_dummy_cmdu_with_tlv(IEEE1905TLVType::SupportedRole);
+        let result =
+            intercept_compare_and_filter_based_on_role(Some(mac), "eth0".to_string(), cmdu.clone())
+                .await;
+        assert_eq!(result.message_id, cmdu.message_id);
+    }
+
+    #[tokio::test]
+    async fn test_intercept_compare_and_filter_based_on_role_searched_role() {
+        let mac = MacAddr::new(0, 0, 0, 0, 0, 5);
+        let db = TopologyDatabase::new(mac, "eth0".to_string()).await;
+        db.set_local_role(Some(Role::Registrar)).await;
+
+        let cmdu = create_dummy_cmdu_with_tlv(IEEE1905TLVType::SearchedRole);
+        let result =
+            intercept_compare_and_filter_based_on_role(Some(mac), "eth0".to_string(), cmdu.clone())
+                .await;
+        assert_eq!(result.message_id, cmdu.message_id);
+    }
 }

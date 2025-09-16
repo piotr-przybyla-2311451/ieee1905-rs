@@ -304,7 +304,9 @@ impl TopologyDatabase {
         debug!(al_mac = %al_mac_address, "Database initialized");
 
         // Get local MAC address from forwarding interface
-        let local_mac = Arc::new(RwLock::new(get_forwarding_interface_mac(interface_name.clone()).unwrap()));
+        let local_mac = Arc::new(RwLock::new(
+            get_forwarding_interface_mac(interface_name.clone()).unwrap(),
+        ));
 
         let db = TopologyDatabase {
             al_mac_address: Arc::new(RwLock::new(al_mac_address)), // Wrapped in Arc<RwLock<T>>
@@ -716,6 +718,7 @@ impl TopologyDatabase {
         tracing::debug!("Lock released — function continues safely");
         event
     }
+
     pub async fn start_topology_cli(self: Arc<Self>) -> io::Result<()> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
@@ -863,5 +866,67 @@ impl TopologyDatabase {
         disable_raw_mode()?;
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         Ok(())
+    }
+
+    pub async fn is_there_registrar_already(&self) -> bool {
+        let nodes = self.nodes.read().await;
+        nodes
+            .values()
+            .any(|node| node.device_data.registry_role == Some(Role::Registrar))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pnet::datalink::MacAddr;
+
+    fn create_device(mac: MacAddr, role: Option<Role>) -> Ieee1905DeviceData {
+        Ieee1905DeviceData::new(mac, None, None, role)
+    }
+
+    #[tokio::test]
+    async fn test_is_there_registrar_already_none() {
+        let db = TopologyDatabase::new(
+            MacAddr::new(0, 0, 0, 0, 0, 1),
+            "eth0".to_string(),
+        )
+        .await;
+
+        assert!(!db.is_there_registrar_already().await);
+    }
+
+    #[tokio::test]
+    async fn test_is_there_registrar_already_with_registrar() {
+        let db = TopologyDatabase::new(
+            MacAddr::new(0, 0, 0, 0, 0, 2),
+            "eth0".to_string(),
+        )
+        .await;
+
+        let device = create_device(MacAddr::new(0, 1, 2, 3, 4, 5), Some(Role::Registrar));
+        db.update_ieee1905_topology(device, UpdateType::DiscoveryReceived, None, None)
+            .await;
+
+        assert!(db.is_there_registrar_already().await);
+    }
+
+    #[tokio::test]
+    async fn test_is_there_registrar_already_with_enrollee_only() {
+        let db = TopologyDatabase::new(
+            MacAddr::new(0, 0, 0, 0, 0, 3),
+            "eth0".to_string(),
+        )
+        .await;
+
+        let device1 = create_device(MacAddr::new(0, 1, 2, 3, 4, 6), Some(Role::Enrollee));
+        let device2 = create_device(MacAddr::new(0, 1, 2, 3, 4, 7), None);
+
+        db.update_ieee1905_topology(device1, UpdateType::DiscoveryReceived, None, None)
+            .await;
+        db.update_ieee1905_topology(device2, UpdateType::DiscoveryReceived, None, None)
+            .await;
+
+        assert!(!db.is_there_registrar_already().await);
     }
 }

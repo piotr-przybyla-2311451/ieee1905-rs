@@ -79,6 +79,7 @@ pub enum RegistrationResult {
     NoRangesAvailable = 0x02,
     ServiceNotSupported = 0x03,
     OperationNotSupported = 0x04,
+    ControlerAlreadyInNetwork = 0x5,
 }
 
 impl RegistrationResult {
